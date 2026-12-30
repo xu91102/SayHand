@@ -1,42 +1,62 @@
-name: Check both SayHand timing fixes on Windows
+name: Verify the pause test alone and with the split screen test
 on:
   push:
     branches: [perf/checks]
 permissions:
   contents: read
 jobs:
-  combined:
+  windows:
     runs-on: windows-2025
     timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: pause
+            tree: db058f6a564516013dfaca5ae5d118e57548f47a
+          - version: combined
+            tree: 036c48e9fef37c13bd7449ae4409fc52a958267b
+    name: ${{ matrix.version }}
     env:
       RUST_TEST_THREADS: "4"
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 51154667994d402f4d55c8acf52c9a318c86df37
+          ref: refs/heads/test/pause
           persist-credentials: false
       - uses: actions/checkout@v4
+        if: matrix.version == 'combined'
         with:
           ref: 22841cf01272de2d28a95baa333b349fc386c414
           path: halves
           fetch-depth: 2
           persist-credentials: false
-      - name: Verify the combined source tree
+      - name: Verify source tree
         id: source
         shell: bash
         run: |
           set -euo pipefail
           git log -1 --format="%H %T"
-          git -C halves log -1 --format="%H %T"
-          git -C halves diff HEAD^ HEAD -- src/push_to_talk_tests.rs | git apply --index
+          if [[ "${{ matrix.version }}" == combined ]]; then
+            git -C halves log -1 --format="%H %T"
+            git -C halves diff HEAD^ HEAD -- src/push_to_talk_tests.rs | git apply --index
+          fi
           git write-tree
-          test "$(git write-tree)" = 25276ff8d57a52981a3c2740462d6caa11b91002
-      - name: Run both timing tests
+          test "$(git write-tree)" = "${{ matrix.tree }}"
+      - name: Run timing tests twice
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked --bin sayhand -- both_halves_go_along_if_wanted a_pause_at_the_end_of_every_answer_costs_next_to_nothing --nocapture | tee "$RUNNER_TEMP/timing.log"
-          grep -Fq "test result: ok. 2 passed; 0 failed" "$RUNNER_TEMP/timing.log"
+          cases=(a_pause_at_the_end_of_every_answer_costs_next_to_nothing)
+          if [[ "${{ matrix.version }}" == combined ]]; then
+            cases+=(both_halves_go_along_if_wanted)
+          fi
+          result=0
+          for pass in 1 2; do
+            cargo test --locked --bin sayhand -- "${cases[@]}" --nocapture | tee "$RUNNER_TEMP/test-$pass.log" || result=1
+            grep -Fq "test result: ok. ${#cases[@]} passed; 0 failed" "$RUNNER_TEMP/test-$pass.log" || result=1
+          done
+          exit "$result"
       - name: Run the README suite
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}
         run: cargo test --locked
