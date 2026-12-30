@@ -1,4 +1,4 @@
-name: Compare SayHand completion with upstream on Windows
+name: Check SayHand timing tests on Windows
 on:
   push:
     branches: [perf/checks]
@@ -12,33 +12,37 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: upstream-readme
-            revision: b4b66d0d102cb13dfaa406d6c900926b8b969371
-          - label: fix-readme
-            revision: fa8137d5ce41b7bcbfffc7f364be56f6d4556074
-          - label: upstream-opt1
-            revision: b4b66d0d102cb13dfaa406d6c900926b8b969371
-    name: ${{ matrix.label }}
+          - branch: halves
+            test: both_halves_go_along_if_wanted
+          - branch: pause
+            test: a_pause_at_the_end_of_every_answer_costs_next_to_nothing
+    name: ${{ matrix.branch }}
+    env:
+      RUST_TEST_THREADS: "4"
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.revision }}
+          ref: refs/heads/test/${{ matrix.branch }}
+          fetch-depth: 2
           persist-credentials: false
-      - name: Record revision
+      - name: Record revision and verify base
+        id: revision
         shell: bash
         run: |
           set -euo pipefail
           git log -1 --format="%H %T"
-          test "$(git rev-parse HEAD)" = "${{ matrix.revision }}"
-          rustc -Vv
-      - name: README suite
-        if: matrix.label != 'upstream-opt1'
-        env:
-          RUST_TEST_THREADS: "4"
+          test "$(git rev-parse HEAD^)" = b4b66d0d102cb13dfaa406d6c900926b8b969371
+          git diff --stat HEAD^ HEAD
+      - name: Run the affected test twice
+        shell: bash
+        run: |
+          set -euo pipefail
+          result=0
+          for pass in 1 2; do
+            cargo test --locked --bin sayhand "${{ matrix.test }}" -- --nocapture | tee "$RUNNER_TEMP/check-$pass.log" || result=1
+            grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/check-$pass.log" || result=1
+          done
+          exit "$result"
+      - name: Run the full suite with the README settings
+        if: ${{ !cancelled() && steps.revision.outcome == 'success' }}
         run: cargo test --locked
-      - name: Upstream suite with the earlier CI profile
-        if: matrix.label == 'upstream-opt1'
-        env:
-          CARGO_PROFILE_TEST_DEBUG: "0"
-          CARGO_PROFILE_TEST_OPT_LEVEL: "1"
-        run: cargo test --locked -- --test-threads=4
