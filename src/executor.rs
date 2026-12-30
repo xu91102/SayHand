@@ -1278,6 +1278,10 @@ mod tests {
     }
 
     fn rig_with_closer(speed: Speed, practice: bool, settle: Settle, short: bool, closer: Option<Closer>) -> Rig {
+        timed_rig(speed, practice, settle, short, closer, 3)
+    }
+
+    fn timed_rig(speed: Speed, practice: bool, settle: Settle, short: bool, closer: Option<Closer>, letter: u64) -> Rig {
         let ms = Duration::from_millis;
         let (s, store, gen_) = (Arc::new(Shared::default()), Arc::new(FrameStore::default()), Arc::new(AtomicU64::new(1)));
         store.push(flat(800, 600, 200));
@@ -1294,7 +1298,7 @@ mod tests {
             store: store.clone(),
             speed,
             paces: (&Mouse::default()).into(),
-            letter: 3,
+            letter,
             settle,
             stroke: ms(60),
             generation: gen_.clone(),
@@ -1319,6 +1323,44 @@ mod tests {
         let thread = std::thread::spawn(move || h.run(jrx, move |o| drop(otx.send(o))));
         let basis = Basis { frame: store.latest().unwrap(), foreground: 0, marks: 0, insist: false };
         Rig { s, store, gen_, lease, tx, rx, basis, ink, next, thread }
+    }
+
+    // Real executor, synthetic input sink. Exclude rig construction and the warm-up.
+    #[test]
+    #[ignore = "wall-clock benchmark"]
+    fn desktop_latency() {
+        let cfg = crate::config::Config::default();
+        let ms = Duration::from_millis;
+        let settle = Settle { first: ms(cfg.screen.first_change_ms), quiet: ms(cfg.screen.quiet_ms), max: ms(cfg.screen.max_settle_ms) };
+        for case in ["pointer", "typing", "focus"] {
+            let mut samples = Vec::new();
+            for n in 0..12 {
+                let r = timed_rig(cfg.mouse.speed, false, settle, false, None, cfg.keyboard.letter_ms);
+                let action = match case {
+                    "typing" => Action::Type { text: "中文abc".repeat(12) },
+                    "focus" => {
+                        r.patch_after_input(Rect::around(400, 300, 8, 8));
+                        Action::Click { x: 400, y: 300 }
+                    }
+                    _ => Action::Move { x: 400, y: 300 },
+                };
+                let t = Instant::now();
+                r.job(action);
+                let o = r.rx.recv_timeout(ms(6000)).expect("executor timeout");
+                let elapsed = t.elapsed().as_micros() as u64;
+                assert!(matches!(o.kind, Kind::Done { .. }), "{:?}", o.kind);
+                let events = r.events();
+                match case {
+                    "typing" => assert_eq!(events, "中文abc".repeat(12).encode_utf16().map(|c| format!("u{c:x}")).collect::<Vec<_>>()),
+                    "focus" => assert!(events.iter().any(|v| v.ends_with(" down"))),
+                    _ => assert!(events.iter().any(|v| v == "to 400,300")),
+                }
+                if n > 0 {
+                    samples.push(elapsed);
+                }
+            }
+            println!("LATENCY {case} us={samples:?} median={}", crate::bench::percentile(&mut samples.clone(), 0.5));
+        }
     }
 
     impl Rig {

@@ -1,0 +1,33 @@
+name: Windows performance
+on:
+  push:
+    branches: [perf/desktop-latency]
+permissions:
+  contents: read
+concurrency:
+  group: desktop-latency-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustc -Vv
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: sayhand-msvc-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
+      - name: Build test executable
+        run: cargo test --locked --bin sayhand --no-run
+      - name: Time the executor on a simulated desktop
+        run: cargo test --locked --bin sayhand desktop_latency -- --ignored --nocapture --test-threads=1
+      - name: Regression tests
+        run: cargo test --locked --bin sayhand -- --test-threads=2
