@@ -1,0 +1,44 @@
+name: Verify each change with keypad feedback counted separately
+on:
+  push:
+    branches: [perf/recheck]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        change: [keypad, pictures, pointer, typing, settle, guard, apps]
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/perf/${{ matrix.change }}
+          persist-credentials: false
+      - name: Record the branch commit and source tree
+        run: git log -1 --format="%H %T"
+      - uses: actions/checkout@v4
+        if: matrix.change != 'keypad'
+        with:
+          path: keypad-fix
+          ref: refs/heads/perf/keypad
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Apply the independently reviewed test change only
+        if: matrix.change != 'keypad'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C keypad-fix log -1 --format="%H %T"
+          test "$(git -C keypad-fix rev-parse HEAD^{tree})" = 8e7c2bcfdf3f4c83799610f7470f687660a31063
+          test "$(git -C keypad-fix rev-parse HEAD^)" = 7ea361438903d520698aa604a07d74cd73374372
+          git -C keypad-fix diff HEAD^ HEAD -- src/agent_tests.rs | git apply --index
+          git diff --cached --stat
+          git write-tree
+      - name: Complete Windows regression suite
+        run: cargo test --locked --bin sayhand -- --test-threads=2
