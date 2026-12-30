@@ -119,7 +119,7 @@ section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String 
 section!(Audio { microphone: String = String::new() });
 section!(Mouse { size: u32 = 20, rest_s: f64 = 4.0, speed: Speed = Speed::Fast, fast_ms: Way = [180.0, 260.0, 520.0], in_a_row_ms: Way = [110.0, 170.0, 320.0], slow_ms: Way = [380.0, 800.0, 1300.0], still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
 section!(Keyboard { letter_ms: u64 = 15, batch_chars: usize = 1 });
-section!(Model { provider: String = OPENAI.into(), session: bool = true, quick: bool = true, film: bool = true, max_parallel: usize = 3, hedge_ms: u64 = 2500 });
+section!(Model { provider: String = OPENAI.into(), session: bool = true, quick: bool = true, lean: bool = false, film: bool = true, max_parallel: usize = 3, hedge_ms: u64 = 2500 });
 
 // USD per 1M tokens of a model the program does not know; all 0: its own table counts.
 section!(Price { input: f64 = 0.0, cached: f64 = 0.0, written: f64 = 0.0, output: f64 = 0.0 });

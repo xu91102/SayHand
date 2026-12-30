@@ -14,6 +14,7 @@ provider = "openai"                # openai | deepseek | the name of a custom [p
 session = true                     # keep one conversation going; false: every request is self-contained
 # Lines starting with "# " depend on who works: openai has the second value, and so has everybody else with speed = "normal". Without the "# " a line counts for all
 # quick = true                     # openai: false. Open apps through a text-only request, about 0.5 s faster
+lean = false                       # for complete commands with DeepSeek/custom: one initial screen request, omit old full screens from later requests
 film = true                        # the model may ask what came and went on the screen, after a step or during the last 20 s; kept in memory only, up to 96 MB
 # max_parallel = 3                 # openai: 1. Concurrent requests while the user is speaking
 hedge_ms = 2500                    # send a second request when one shows no activity for this long, and further ones later and later

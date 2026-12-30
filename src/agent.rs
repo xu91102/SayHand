@@ -725,6 +725,8 @@ struct Flight {
     won: bool,
     /// Asked without a screenshot; may only open an app.
     quick: bool,
+    /// This screen request started in lean mode, even if the user has since started talking.
+    lean: bool,
     /// Some output arrived.
     got: bool,
     /// Its step was carried out; only more of them and the usage report are still to come.
@@ -854,7 +856,7 @@ struct Placed {
 impl Flight {
     fn new(why: &'static str, basis: Basis, known: Known, quick: bool, abort: Option<AbortHandle>) -> Self {
         let (now, think) = (Instant::now(), known.think);
-        Self { t0: now, why, basis, abort, cancel: None, known, won: false, quick, got: false, used: false, hedged: false, think, waits: None, alive: now, heard_of: now, misread: false, first: None, ahead: None, ask: None, plain: false, unsure: None, thoughts: String::new(), spoke: false }
+        Self { t0: now, why, basis, abort, cancel: None, known, won: false, quick, lean: false, got: false, used: false, hedged: false, think, waits: None, alive: now, heard_of: now, misread: false, first: None, ahead: None, ask: None, plain: false, unsure: None, thoughts: String::new(), spoke: false }
     }
 
     /// Only looks after the marks.
@@ -2098,6 +2100,10 @@ impl Agent {
         self.vision.line.as_ref().filter(|_| self.cfg.model.session && usable)
     }
 
+    fn lean_requests(&self) -> bool {
+        self.cfg.model.lean && self.cfg.provider.api != crate::config::Api::OpenAi && self.all_there() && !self.listening() && !self.task.open
+    }
+
     fn ask(&mut self, why: &'static str) {
         let looks = after_marks(why);
         // while the user has the mouse, the model may still draw along with what they say
@@ -2217,9 +2223,10 @@ impl Agent {
             // nothing goes on from an answer, so nothing else would ever end it
             self.filmed = None;
         }
-        let mut ask = Ask { shared: Default::default(), frame: Some(frame), cross, back, text, marks: (false, false), views, film, think, size, scale, link, open: self.task.open, plain: false };
+        let lean = self.lean_requests();
+        let mut ask = Ask { shared: Default::default(), transient_screen: lean, frame: Some(frame), cross, back, text, marks: (false, false), views, film, think, size, scale, link, open: self.task.open, plain: false };
         // what is asked while the user still talks waits for a word of its own
-        let twin = self.cfg.provider.twice && !looks && !ask.open && !matches!(why, "hedge" | AFRESH | AHEAD) && self.unheard == 0;
+        let twin = self.cfg.provider.twice && !lean && !looks && !ask.open && !matches!(why, "hedge" | AFRESH | AHEAD) && self.unheard == 0;
         let again = (self.cfg.provider.plain_after_ms > 0 && !looks && !think && !ask.open).then(|| ask.clone());
         if let Some(hold) = twin.then(|| self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, images)).flatten() {
             let id = self.next_id();
@@ -2288,6 +2295,11 @@ impl Agent {
 
     /// A question of which nothing is heard for this long is asked once more; if that brings nothing either, the next time comes twice as late.
     fn patience(&self) -> Duration {
+        // The first backup replaces an immediate twin. After that use the full
+        // provider timeout and the same exponential backoff as before.
+        if self.unheard == 0 && self.lean_requests() && self.cfg.provider.twice && !self.cfg.provider.one_by_one() {
+            return self.vision.backup_after(Duration::from_millis(self.cfg.model.hedge_ms));
+        }
         let first = self.first_patience();
         (first * (1 << self.unheard.min(5))).min(RETRY_MOST.max(first))
     }
@@ -2420,6 +2432,7 @@ impl Agent {
             TIDY => note("tidy", &[]),
             HANDS_OFF => note("hands_off", &[("seconds", self.touch.elapsed().as_secs().max(1))]),
             WATCHED => note("watched", &[]),
+            "next step" if self.lean_requests() && !self.task.lasting => note("lean_done", &[]),
             STOPS_SHORT => note("stops_short", &[("seconds", self.task.last_heard.elapsed().as_secs())]),
             _ => {}
         }
@@ -2796,11 +2809,12 @@ impl Agent {
     }
 
     fn launch(&mut self, id: u64, why: &'static str, ask: Ask, hold: Hold, basis: Basis, known: Known) {
-        let (quick, lined) = (ask.frame.is_none(), ask.link.is_some());
+        let (quick, lined, lean) = (ask.frame.is_none(), ask.link.is_some(), ask.transient_screen);
         let (vision, tx) = (self.vision.clone(), self.tx.clone());
         let h = tokio::spawn(async move { vision.ask(ask, hold, |size, e| drop(tx.send(Ev::Model(id, size, e)))).await });
         let abort = (!lined).then(|| h.abort_handle());
         let mut f = Flight::new(why, basis, known, quick, abort);
+        f.lean = lean;
         f.cancel = (lined && self.cfg.provider.one_by_one()).then(|| h.abort_handle());
         self.flights.insert(id, f);
     }
@@ -2970,6 +2984,13 @@ impl Agent {
                             f.won = true;
                         } else if mine && !stale_words {
                             f.won = true;
+                            if f.lean && !only_marks {
+                                // Keep this stream for accounting, but no further step may
+                                // come from it or a delayed answer to the same command.
+                                f.used = true;
+                                let task = f.known.task;
+                                self.drop_flights(|other| !other.used && !other.looks() && other.known.task == task && other.known.heard <= words);
+                            }
                             self.task.led_to(words, thought);
                             self.finish();
                             self.task.more |= by_task && newer;

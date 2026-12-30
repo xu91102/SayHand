@@ -519,3 +519,104 @@ async fn whoever_names_nothing_is_told_again_after_it_has_learned_it() {
     }).collect();
     assert_eq!(seen, ["told", "told", "pressed", "looked", "pressed", "told", "looked", "pressed"], "{}", r.written());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lean_requests_keep_the_tool_result_and_send_only_the_current_screen() {
+    let mut r = held("lean-service", None);
+    let asked = own(&mut r, Places::Thousandths, vec![clicks(&[(500, 500)]), done()], says("")).await;
+    (r.a.cfg.provider.pace, r.a.cfg.provider.twice) = (Pace::Fast, true);
+    r.a.cfg.model = toml::from_str("lean = true").unwrap();
+    r.type_in("点一下中间");
+    assert_eq!(r.whys(), ["speech"]);
+    assert!(!r.a.flights.values().any(|f| f.quick));
+    assert_eq!(r.until("the end", |r| r.a.task.finished.is_some()).await, ["click(960, 540)"]);
+    let q = questions(&asked);
+    assert_eq!(q.len(), 2);
+    for body in &q {
+        let messages = body["messages"].to_string();
+        assert_eq!(messages.matches("data:image/jpeg;base64,").count(), 1);
+        assert!(!messages.contains("\"once\":"));
+        assert!(newest(body).contains("Screen now"));
+    }
+    assert_eq!(roles(&q[1]), ["system", "user", "assistant", "tool", "user"]);
+    let m = &q[1]["messages"];
+    assert!(m[1]["content"].to_string().contains("点一下中间"));
+    let note = r.a.vision.prompts.note("lean_done", &[]);
+    assert!(!note.is_empty() && !newest(&q[0]).contains(&note) && newest(&q[1]).contains(&note));
+    assert_eq!(m[2]["tool_calls"][0]["id"], m[3]["tool_call_id"]);
+    assert!(m[3]["content"].as_str().unwrap().contains("done"));
+}
+
+#[tokio::test]
+async fn lean_fast_only_races_a_silent_request_then_backs_off() {
+    let mut r = held("lean-silent", None);
+    own(&mut r, Places::Thousandths, vec![done()], says("")).await;
+    let service = Service::new("http://127.0.0.1:9/v1/chat/completions", Manner::new(Format::Chat), (Places::Pixels, false), false, 1300);
+    let v = Arc::make_mut(&mut r.a.vision);
+    v.line = v.line.take().map(|l| l.at_service(Some(Arc::new(service))));
+    (r.a.cfg.provider.pace, r.a.cfg.provider.twice) = (Pace::Fast, true);
+    r.a.cfg.model = toml::from_str("lean = true\nhedge_ms = 1500").unwrap();
+    r.type_in("点一下中间");
+    let first = r.flight();
+    let age = |r: &mut Rig, ms| {
+        for f in r.a.flights.values_mut() {
+            f.heard_of = Instant::now() - Duration::from_millis(ms);
+        }
+        r.a.on_tick();
+    };
+    age(&mut r, 800);
+    assert_eq!(r.whys(), ["speech"]);
+    age(&mut r, 1800);
+    assert_eq!(r.whys(), ["speech", "hedge"]);
+    age(&mut r, 5400);
+    assert_eq!(r.whys(), ["speech", "hedge"], "further silence uses normal backoff");
+    let second = r.flight();
+    r.reply(second, Action::Click { x: 10, y: 20 });
+    r.reply(first, Action::Click { x: 90, y: 80 });
+    assert_eq!(r.presses(), ["click(10, 20)"]);
+}
+
+#[tokio::test]
+async fn lean_keeps_confirmation_and_does_not_change_openai_dispatch() {
+    let mut r = held("lean-openai", None);
+    assert!(!r.a.cfg.model.lean);
+    r.a.cfg.model.lean = true;
+    r.type_in("打开记事本");
+    assert!(r.a.flights.values().any(|f| f.quick));
+
+    let mut r = held("lean-confirm", None);
+    r.a.cfg.model.lean = true;
+    r.a.cfg.provider.api = Api::DeepSeek;
+    r.a.cfg.provider.twice = true;
+    r.type_in("把这封信发出去");
+    assert_eq!(r.whys(), ["speech"]);
+    let id = r.flight();
+    r.reply(id, Action::AskConfirm { what: "发送邮件".into() });
+    assert!(r.a.confirm.is_some() && r.presses().is_empty());
+    r.type_in("取消");
+    assert!(r.a.confirm.is_none() && r.presses().is_empty());
+}
+
+#[tokio::test]
+async fn lean_done_rejects_a_late_click_from_the_original_question() {
+    let mut r = held("lean-finished", None);
+    r.a.cfg.model.lean = true;
+    r.a.cfg.provider.api = Api::DeepSeek;
+    r.a.cfg.provider.twice = true;
+    r.type_in("点一下中间");
+    let original = r.flight();
+    let old = Instant::now() - Duration::from_secs(8);
+    let f = r.a.flights.get_mut(&original).unwrap();
+    (f.t0, f.heard_of) = (old, old);
+    r.a.on_tick();
+    let backup = r.flight();
+    assert_ne!(original, backup);
+    r.reply(backup, Action::Done);
+    assert!(r.a.task.finished.is_some());
+    r.reply(original, Action::Click { x: 90, y: 80 });
+    r.reply(backup, Action::Click { x: 120, y: 100 });
+    assert!(r.presses().is_empty());
+    r.end(original);
+    r.end(backup);
+    assert!(r.a.flights.is_empty());
+}

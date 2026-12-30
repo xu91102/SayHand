@@ -693,7 +693,11 @@ impl Agent {
             self.answer(false, "not confirmed: the user was saying something else when the question came up");
         }
         self.go_on_again();
-        self.ask_quick(false);
+        // A full question follows unless the user just finished. Keep the words-only
+        // path when it is the only way to clear existing marks.
+        if over || !self.lean_requests() {
+            self.ask_quick(false);
+        }
         if over {
             // whether the marks can go now is for the model to say
             self.task.finished = Some(now);
