@@ -1,4 +1,4 @@
-name: Verify the pause test alone and with the split screen test
+name: Verify the fast tier test alone and with the pause and split screen tests
 on:
   push:
     branches: [perf/checks]
@@ -12,17 +12,24 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - version: pause
-            tree: db058f6a564516013dfaca5ae5d118e57548f47a
+          - version: tier
+            tree: 410ec8fe7c5c1d453879dbadfe84915b98574630
           - version: combined
-            tree: 036c48e9fef37c13bd7449ae4409fc52a958267b
+            tree: 3c7a313d6b5f4e91600d23f3957a592b571ad880
     name: ${{ matrix.version }}
     env:
       RUST_TEST_THREADS: "4"
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: refs/heads/test/pause
+          ref: refs/heads/test/fast-tier
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: matrix.version == 'combined'
+        with:
+          ref: 90e654baf9c2c946e93926d686334c36e09c3fe9
+          path: pause
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/checkout@v4
         if: matrix.version == 'combined'
@@ -38,18 +45,20 @@ jobs:
           set -euo pipefail
           git log -1 --format="%H %T"
           if [[ "${{ matrix.version }}" == combined ]]; then
+            git -C pause log -1 --format="%H %T"
+            git -C pause diff HEAD~2 HEAD -- src/agent_tests.rs | git apply --index
             git -C halves log -1 --format="%H %T"
             git -C halves diff HEAD^ HEAD -- src/push_to_talk_tests.rs | git apply --index
           fi
           git write-tree
           test "$(git write-tree)" = "${{ matrix.tree }}"
-      - name: Run timing tests twice
+      - name: Run targeted tests twice
         shell: bash
         run: |
           set -euo pipefail
-          cases=(a_pause_at_the_end_of_every_answer_costs_next_to_nothing)
+          cases=(the_fast_tier_is_found_again_when_the_account_has_got_it)
           if [[ "${{ matrix.version }}" == combined ]]; then
-            cases+=(both_halves_go_along_if_wanted)
+            cases+=(both_halves_go_along_if_wanted a_pause_at_the_end_of_every_answer_costs_next_to_nothing)
           fi
           result=0
           for pass in 1 2; do
