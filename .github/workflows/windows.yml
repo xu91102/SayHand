@@ -1,4 +1,4 @@
-name: Verify SayHand late actions on Windows
+name: Compare SayHand completion with upstream on Windows
 on:
   push:
     branches: [perf/checks]
@@ -7,30 +7,38 @@ permissions:
 jobs:
   windows:
     runs-on: windows-2025
-    timeout-minutes: 45
-    env:
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: upstream-readme
+            revision: b4b66d0d102cb13dfaa406d6c900926b8b969371
+          - label: fix-readme
+            revision: fa8137d5ce41b7bcbfffc7f364be56f6d4556074
+          - label: upstream-opt1
+            revision: b4b66d0d102cb13dfaa406d6c900926b8b969371
+    name: ${{ matrix.label }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: refs/heads/fix/late-action
+          ref: ${{ matrix.revision }}
           persist-credentials: false
       - name: Record revision
         shell: bash
         run: |
           set -euo pipefail
           git log -1 --format="%H %T"
-          test "$(git rev-parse HEAD^{tree})" = 5c55adc54be01e79b7939f2aed231d6af44adbc7
-      - uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            target
-          key: sayhand-msvc-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
-      - name: Build the application
-        run: cargo build --locked --bin sayhand --profile test
-      - name: Completion regression tests
-        run: cargo test --locked --bin sayhand after_done_ -- --test-threads=1
-      - name: Regression tests with the README thread count
+          test "$(git rev-parse HEAD)" = "${{ matrix.revision }}"
+          rustc -Vv
+      - name: README suite
+        if: matrix.label != 'upstream-opt1'
+        env:
+          RUST_TEST_THREADS: "4"
+        run: cargo test --locked
+      - name: Upstream suite with the earlier CI profile
+        if: matrix.label == 'upstream-opt1'
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_PROFILE_TEST_OPT_LEVEL: "1"
         run: cargo test --locked -- --test-threads=4
