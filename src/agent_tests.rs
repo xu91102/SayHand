@@ -2298,6 +2298,8 @@ fn with_a_hand(r: &mut Rig, closer: Option<crate::executor::Closer>) -> Arc<Sim>
         speed: crate::config::Speed::Fast,
         paces: (&crate::config::Mouse::default()).into(),
         letter: 3,
+        batch_chars: 1,
+        adaptive: false,
         settle: Settle { first: ms(350), quiet: ms(150), max: ms(1500) },
         stroke: ms(60),
         generation: r.a.generation.clone(),
@@ -3784,4 +3786,50 @@ async fn live_decisions_old_app_suggestions_cannot_bypass_source_checks() {
     live_decided(&mut r, "b", 0.05, 0.01);
     r.a.on_listen(ListenEv::App { source: Some("a".into()), name: "记事本".into(), sure: 0.99, addressed: 0.99 });
     assert!(r.a.flights.is_empty() && r.presses().is_empty());
+}
+
+#[tokio::test]
+async fn stall_guard_stops_before_a_fifth_unproductive_decision() {
+    let mut r = rig("stall-guard");
+    r.a.cfg.session.stall_guard = true;
+    r.hear("打开设置", 0.9, 0.9);
+    for _ in 0..4 {
+        let id = r.flight();
+        r.reply(id, Action::Click { x: 200, y: 300 });
+        assert_eq!(r.presses().len(), 1);
+        r.done(false);
+    }
+    assert!(r.a.acting.is_none() && r.asked().is_none());
+    assert!(r.a.task.steps.is_empty() && r.a.task.heard.is_empty());
+}
+
+#[tokio::test]
+async fn guard_counts_finished_standalone_waits_and_ignores_stale_events() {
+    let mut r = rig("stall-wait");
+    r.a.cfg.session.stall_guard = true;
+    r.hear("等加载", 0.9, 0.9);
+    for i in 0..4 {
+        r.wait_answer(WaitFor::Screen);
+        let id = r.a.task.observed_wait.unwrap();
+        r.a.on(Ev::ObservedWait { id: id + 1, still: true });
+        assert_eq!(r.a.task.observed_wait, Some(id));
+        r.a.on(Ev::ObservedWait { id, still: true });
+        assert_eq!(r.asked().is_some(), i < 3);
+    }
+    assert!(r.a.task.heard.is_empty());
+}
+
+#[tokio::test]
+async fn guard_counts_a_missed_click_and_its_wait_once() {
+    let mut r = rig("stall-follow");
+    r.a.cfg.session.stall_guard = true;
+    r.hear("打开设置", 0.9, 0.9);
+    for i in 0..4 {
+        let id = r.flight();
+        r.answers(id, vec![Action::Click { x: 200, y: 300 }, Action::Wait { on: WaitFor::Screen }]);
+        r.hands_done(false);
+        r.hands_done(false);
+        assert_eq!(r.asked().is_some(), i < 3);
+    }
+    assert!(r.a.task.heard.is_empty());
 }

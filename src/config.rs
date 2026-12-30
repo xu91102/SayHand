@@ -38,6 +38,7 @@ pub enum Speed {
     Slow,
     #[serde(alias = "balanced")]
     Fast,
+    Turbo,
 }
 
 /// How long our own pointer takes for its way: ms for any way, more for each 1000 px, and at most.
@@ -112,12 +113,12 @@ impl Lang {
     }
 }
 
-section!(App { language: Language = Language::Auto, proxy: String = String::new() });
+section!(App { local_apps: bool = false, language: Language = Language::Auto, proxy: String = String::new() });
 section!(Memory { keep_days: u32 = 7 });
 section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), talk: String = "f8".into() });
 section!(Audio { microphone: String = String::new() });
 section!(Mouse { size: u32 = 20, rest_s: f64 = 4.0, speed: Speed = Speed::Fast, fast_ms: Way = [180.0, 260.0, 520.0], in_a_row_ms: Way = [110.0, 170.0, 320.0], slow_ms: Way = [380.0, 800.0, 1300.0], still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
-section!(Keyboard { letter_ms: u64 = 15 });
+section!(Keyboard { letter_ms: u64 = 15, batch_chars: usize = 1 });
 section!(Model { provider: String = OPENAI.into(), session: bool = true, quick: bool = true, film: bool = true, max_parallel: usize = 3, hedge_ms: u64 = 2500 });
 
 // USD per 1M tokens of a model the program does not know; all 0: its own table counts.
@@ -390,8 +391,8 @@ impl Budget {
         if self.daily_usd > 0.0 || self.total_usd > 0.0 { self.clone() } else { Self { daily_usd: 3.0, total_usd: 0.0 } }
     }
 }
-section!(Screen { stop_button: bool = true, fps: u32 = 30, jpeg_quality: u8 = 85, quiet_ms: u64 = 150, first_change_ms: u64 = 350, max_settle_ms: u64 = 1500 });
-section!(Session { ask_first: bool = true, away_s: u64 = 1800, stand_by_s: u64 = 60, task_clear_s: u64 = 45, go_on_s: f64 = 0.8, wait_screen_s: u64 = 600 });
+section!(Screen { adaptive: bool = false, stop_button: bool = true, fps: u32 = 30, jpeg_quality: u8 = 85, quiet_ms: u64 = 150, first_change_ms: u64 = 350, max_settle_ms: u64 = 1500 });
+section!(Session { stall_guard: bool = false, ask_first: bool = true, away_s: u64 = 1800, stand_by_s: u64 = 60, task_clear_s: u64 = 45, go_on_s: f64 = 0.8, wait_screen_s: u64 = 600 });
 section!(Log { dir: String = "logs".into(), text: bool = false, thoughts: bool = false, keep_days: u64 = 14, max_total_mb: u64 = 200, pictures: bool = false, pictures_mb: u64 = 200 });
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -801,6 +802,9 @@ impl Config {
             if way.iter().any(|v| !(0.0..=5000.0).contains(v)) || way[2] < way[0] {
                 return Err(format!("[mouse] {name} 是三个毫秒数，取值范围为 0–5000，第三个不能小于第一个，当前为 {way:?}"));
             }
+        }
+        if !(1..=16).contains(&self.keyboard.batch_chars) {
+            return Err("[keyboard] batch_chars 取值范围为 1–16".into());
         }
         if !(1..=200).contains(&self.keyboard.letter_ms) {
             return Err(format!("[keyboard] letter_ms 取值范围为 1–200，当前为 {}", self.keyboard.letter_ms));
@@ -1285,6 +1289,11 @@ mod tests {
         let speed = |name: &str| Config::parse(&format!("[mouse]\nspeed = {name:?}"), None).unwrap().mouse.speed;
         assert_eq!(["fast", "balanced", "slow", "deliberate"].map(speed), [Speed::Fast, Speed::Fast, Speed::Slow, Speed::Slow]);
         assert_eq!(Config::default().mouse.speed, Speed::Fast);
+        assert_eq!(speed("turbo"), Speed::Turbo);
+        assert_eq!(read("").unwrap().keyboard.batch_chars, 1);
+        for n in [0, 17] {
+            assert!(read(&format!("[keyboard]\nbatch_chars = {n}")).is_err());
+        }
         // whoever never touched it gets the new line with the next version
         let now = renew("[mouse]\nspeed = \"balanced\"\n", "[mouse]\nspeed = \"balanced\"\n", include_str!("../defaults/settings.toml"));
         assert!(now.contains("speed = \"fast\""), "{now}");

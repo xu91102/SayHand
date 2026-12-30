@@ -290,7 +290,7 @@ fn chosen(id: &str, value: &str, cfg: &Config) -> Option<Lines> {
         (SPEED_CUSTOM, "fast" | "normal") => line(&format!("provider.{}", used_as(cfg, Api::Custom)), "speed", value),
         (PRECISE_DEEPSEEK, "on" | "off") => vec![(format!("provider.{}", used_as(cfg, Api::DeepSeek)), "precise", (value == "on").to_string())],
         (PRECISE_CUSTOM, "on" | "off") => vec![(format!("provider.{}", used_as(cfg, Api::Custom)), "precise", (value == "on").to_string())],
-        ("pointer", "fast" | "slow") => line("mouse", "speed", value),
+        ("pointer", "fast" | "slow" | "turbo") => line("mouse", "speed", value),
         ("lang", "zh" | "en") => line("app", "language", value),
         ("mic", _) => line("audio", "microphone", value),
         ("mode", "key" | "open") => vec![("hear".into(), "always", (value == "open").to_string())],
@@ -397,9 +397,10 @@ impl Accounts {
         speed["why"] = why.unwrap_or("").into();
         let other = |id: &str, api: Api| gives(id, "speed", if cfg.pace_of(used_as(&cfg, api), api) == Pace::Fast { "fast" } else { "normal" }, [["normal", "normal"], ["fast", "quick"]]);
         let precise = |id: &str, api: Api| gives(id, "precise", if cfg.precise(used_as(&cfg, api), api) { "on" } else { "off" }, [["off", "off"], ["on", "on"]]);
+        let pointer = match cfg.mouse.speed { Speed::Fast => "fast", Speed::Slow => "slow", Speed::Turbo => "turbo" };
         let rows = [
             speed,
-            gives("pointer", "pointer", if cfg.mouse.speed == Speed::Slow { "slow" } else { "fast" }, [["slow", "slow"], ["fast", "fast"]]),
+            json!({"id":"pointer", "name":"pointer", "value":pointer, "options":[["slow","slow"], ["fast","fast"], ["turbo","turbo"]]}),
             other(SPEED_DEEPSEEK, Api::DeepSeek),
             other(SPEED_CUSTOM, Api::Custom),
             precise(PRECISE_DEEPSEEK, Api::DeepSeek),
@@ -660,6 +661,7 @@ mod tests {
     fn what_is_pressed_ends_up_in_the_settings() {
         let new = Config::delivered();
         let press = |all: &[(&str, &str)]| after(all.iter().flat_map(|(id, value)| chosen(id, value, &new).unwrap()).collect());
+        assert_eq!(press(&[("pointer", "turbo")]).mouse.speed, Speed::Turbo);
         let c = press(&[("work", "deepseek"), ("pointer", "slow"), ("lang", "en"), ("mic", "麦克风 (USB \"A\")"), ("key", "ctrl+alt")]);
         assert_eq!((c.provider.api, c.mouse.speed, c.app.language, c.lang()), (Api::DeepSeek, Speed::Slow, Language::En, Lang::En));
         assert_eq!((c.audio.microphone.as_str(), c.hotkeys.talk.as_str()), ("麦克风 (USB \"A\")", "ctrl+alt"));

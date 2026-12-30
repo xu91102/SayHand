@@ -663,8 +663,22 @@ impl Agent {
         if !first && !new.contains(char::is_alphanumeric) && self.confirm.is_none() && !over {
             return self.all_said(new);
         }
+        let local = self.cfg.app.local_apps && self.opts.execute && self.opts.sim.is_none() && passed.is_empty()
+            && self.task.heard.is_empty() && self.task.steps.is_empty() && self.acting.is_none() && self.paused.is_none()
+            && self.confirm.is_none() && self.marking.is_none() && self.flights.is_empty() && self.talks.is_empty();
         self.stand_still();
         self.take_in(new, first, None);
+        if local && let Some(app) = crate::local_router::command(words) && let Some(frame) = self.picture() {
+            self.look_up_what_is_kept();
+            if !self.kept.any() {
+                let id = self.next_id();
+                let basis = Basis { frame, foreground: self.foreground(), marks: self.ink.watch.rev(), insist: false };
+                self.start_acting(id, basis, Some((app, self.task.heard.len())));
+                self.log.ev("local_app", json!({"id": id}));
+                self.begin(Action::OpenApp { name: app.name.into() }, String::new(), None, false);
+                return;
+            }
+        }
         if answers {
             if phrases::is_confirm(words) {
                 return self.answer(true, CONFIRMED);

@@ -515,6 +515,29 @@ impl Inner {
         times.into_iter().map(|n| n >= OFTEN).collect()
     }
 
+    // Only accelerate a small, isolated reaction. New displays, distant tiles and
+    // motion that was present before the click all require the normal wait.
+    fn local_reaction(&self, since: Instant, calm: &Calm, (x, y): (i32, i32)) -> Option<Instant> {
+        let f = self.frame.as_ref()?;
+        let w = f.tiles().0;
+        let mut last = None;
+        let mut reacted = false;
+        for (at, change) in self.history.iter().rev().take_while(|(at, _)| *at >= since) {
+            let mut samples = 0u32;
+            for (k, &count) in change.as_ref()?.iter().enumerate().filter(|(_, count)| **count > 0) {
+                let cx = f.x + ((k % w) * TILE + TILE / 2) as i32;
+                let cy = f.y + ((k / w) * TILE + TILE / 2) as i32;
+                if cx.abs_diff(x) > 120 || cy.abs_diff(y) > 80 || *calm.restless.get(k)? {
+                    return None;
+                }
+                samples += u32::from(count);
+            }
+            last.get_or_insert(*at);
+            reacted |= samples >= 24;
+        }
+        last.filter(|_| reacted)
+    }
+
     fn calm(&self, at: Instant) -> Calm {
         let Some(f) = &self.frame else { return Calm { restless: vec![], threshold: 0, blind: false } };
         let (tw, th) = f.tiles();
@@ -753,6 +776,10 @@ impl FrameStore {
 
     /// The same, and how it ended.
     pub fn wait(&self, since: Instant, s: Settle, stop: impl Fn() -> bool) -> Over {
+        self.wait_near(since, s, None, stop)
+    }
+
+    pub fn wait_near(&self, since: Instant, s: Settle, target: Option<(i32, i32)>, stop: impl Fn() -> bool) -> Over {
         let mut i = self.inner.lock().unwrap();
         let calm = i.calm(since);
         if calm.blind {
@@ -766,6 +793,11 @@ impl FrameStore {
         }
         loop {
             let now = Instant::now();
+            if let Some(last_local) = target.and_then(|p| i.local_reaction(since, &calm, p))
+                && now >= last_local + s.quiet.min(Duration::from_millis(80))
+            {
+                return Over::Still;
+            }
             let tiles = i.frame.as_ref().map_or(0, |f| f.tiles().0 * f.tiles().1);
             let first = i.history.iter().find(|(t, m)| *t >= since && calm.moved(m)).map(|(t, _)| *t);
             // once the screen has reacted, motion that keeps going does not hold us up
@@ -1132,6 +1164,24 @@ pub mod tests {
         let t = Instant::now();
         st.push(snow(30, true));
         assert!(st.differs(&before, &st.latest().unwrap(), t), "a window opened");
+    }
+
+    #[test]
+    fn only_a_local_click_reaction_can_shorten_the_wait() {
+        let ms = Duration::from_millis;
+        let st = FrameStore::default();
+        st.push(flat(800, 600, 255));
+        let at = Instant::now();
+        let mut f = flat(800, 600, 255);
+        paint(&mut f, Rect::around(400, 300, 7, 7), 0);
+        st.push(f);
+        let s = Settle { first: ms(1000), quiet: ms(500), max: ms(1500) };
+        assert_eq!(st.wait_near(at, s, Some((400, 300)), || false), Over::Still);
+        assert_eq!(st.wait_near(at, s, Some((20, 20)), || true), Over::Stopped(false));
+        let mut f = flat(800, 600, 255);
+        paint(&mut f, Rect::around(60, 60, 7, 7), 0);
+        st.push(f);
+        assert!(st.inner.lock().unwrap().local_reaction(at, &Calm { restless: vec![false; 130], threshold: 60, blind: false }, (400, 300)).is_none());
     }
 
     #[test]

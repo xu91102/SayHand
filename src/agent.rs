@@ -199,6 +199,7 @@ pub enum Ev {
     Executed(Outcome),
     Guard(GuardEv),
     ScreenWaited(u64),
+    ObservedWait { id: u64, still: bool },
     Audio(AudioEv),
     /// What marks point at has moved, or is gone.
     Track(News),
@@ -320,6 +321,8 @@ impl Step {
 }
 
 struct Task {
+    progress: crate::progress::Progress,
+    observed_wait: Option<u64>,
     id: u64,
     heard: String,
     steps: Vec<Step>,
@@ -426,6 +429,8 @@ impl Task {
         let now = Instant::now();
         Self {
             id,
+            progress: Default::default(),
+            observed_wait: None,
             heard: String::new(),
             steps: vec![],
             touched: now,
@@ -491,11 +496,13 @@ impl Task {
 
     /// Whatever is waited for from now on is something else.
     fn wait_anew(&mut self) {
+        self.observed_wait = None;
         (self.screen_waits, self.glanced, self.stills, self.still) = (0, false, 0, false);
     }
 
     /// The user has said something to us.
     fn spoken_to(&mut self) {
+        if self.meant != self.heard.len() { self.progress = Default::default(); }
         self.meant = self.heard.len();
         self.spoken = Instant::now();
         // talk in the background does not count, only words for us
@@ -758,6 +765,7 @@ impl Drop for Flight {
 }
 
 struct Acting {
+    local: Option<(crate::local_router::App, usize)>,
     flight: u64,
     generation: u64,
     /// What the step being done goes by.
@@ -1319,6 +1327,20 @@ impl Agent {
             Ev::Model(id, size, e) => self.on_model(id, size, e),
             Ev::Executed(o) => self.on_executed(o),
             Ev::Guard(g) => self.on_guard(g),
+            Ev::ObservedWait { id, still } => {
+                if self.task.observed_wait.take_if(|n| *n == id).is_none() || !self.flights.is_empty() || self.acting.is_some() {
+                    return;
+                }
+                let action = Action::Wait { on: WaitFor::Screen };
+                let window = self.foreground();
+                let display = self.store.latest().map(|f| f.display);
+                let unchanged = still && self.can_monitor() && display.is_some();
+                let advice = self.task.progress.observe(id, window, display.unwrap_or_default(), unchanged.then_some(&action));
+                if advice == crate::progress::Advice::Stop {
+                    return self.stalled();
+                }
+                self.screen_ready();
+            }
             Ev::ScreenWaited(task) => {
                 if task == self.task.id && self.flights.is_empty() && self.acting.is_none() {
                     self.screen_ready();
@@ -2138,6 +2160,7 @@ impl Agent {
         let head = self.head.take_if(|_| conn.is_none());
         self.dirty = false;
         if !looks {
+            self.task.observed_wait = None;
             self.laps.asked();
         }
         (self.look, self.before_click, self.task.again) = (None, None, None);
@@ -2194,15 +2217,15 @@ impl Agent {
             // nothing goes on from an answer, so nothing else would ever end it
             self.filmed = None;
         }
-        let ask = Ask { frame: Some(frame), cross, back, text, marks: (false, false), views, film, think, size, scale, link, open: self.task.open, plain: false };
+        let mut ask = Ask { shared: Default::default(), frame: Some(frame), cross, back, text, marks: (false, false), views, film, think, size, scale, link, open: self.task.open, plain: false };
         // what is asked while the user still talks waits for a word of its own
         let twin = self.cfg.provider.twice && !looks && !ask.open && !matches!(why, "hedge" | AFRESH | AHEAD) && self.unheard == 0;
+        let again = (self.cfg.provider.plain_after_ms > 0 && !looks && !think && !ask.open).then(|| ask.clone());
         if let Some(hold) = twin.then(|| self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, images)).flatten() {
             let id = self.next_id();
             self.log.ev("twin", json!({"id": id, "of": id - 1}));
-            self.launch(id, why, ask.clone(), hold, basis.clone(), known.clone());
+            self.launch(id, why, ask.twin(), hold, basis.clone(), known.clone());
         }
-        let again = (self.cfg.provider.plain_after_ms > 0 && !looks && !think && !ask.open).then(|| ask.clone());
         self.launch(id, why, ask, hold, basis, known);
         if let Some(f) = self.flights.get_mut(&id) {
             f.ask = again;
@@ -2801,13 +2824,17 @@ impl Agent {
         }
         let others: Vec<_> = self.flights.extract_if(.., |k, _| *k != id).collect();
         others.iter().for_each(|(k, f)| self.see_out(*k, f, "another came first"));
+        self.start_acting(id, basis, None);
+        true
+    }
+
+    fn start_acting(&mut self, id: u64, basis: Basis, local: Option<(crate::local_router::App, usize)>) {
         self.halted = false;
         // whatever is given up is given up with a new number, so what is held down for the next answer stays down
         let generation = self.generation.load(Ordering::Relaxed);
         self.dirty = false;
         let (seen, front) = (basis.clone(), basis.foreground);
-        self.acting = Some(Acting { flight: id, generation, basis, running: None, seen, front, queue: VecDeque::new(), closed: false, idle: None, pressed: vec![], insist: false, wiped: vec![] });
-        true
+        self.acting = Some(Acting { local, flight: id, generation, basis, running: None, seen, front, queue: VecDeque::new(), closed: false, idle: None, pressed: vec![], insist: false, wiped: vec![] });
     }
 
     fn on_model(&mut self, id: u64, size: (u32, u32), e: ModelEv) {
@@ -3314,6 +3341,10 @@ impl Agent {
             }
             return;
         }
+        // Standalone waits do not use the executor. Count only waits that really timed out
+        // without feedback. A newer question or cancellation invalidates the observation.
+        let observe = self.can_monitor().then(|| self.next_id());
+        self.task.observed_wait = observe;
         let (store, tx, task) = (self.store.clone(), self.tx.clone(), self.task.id);
         let q = Duration::from_millis(self.cfg.screen.quiet_ms);
         let patient = Settle::patient(q);
@@ -3322,7 +3353,11 @@ impl Agent {
         std::thread::spawn(move || {
             let t0 = Instant::now();
             let over = store.wait(since, s, || false);
-            let _ = tx.send(Ev::ScreenWaited(task));
+            let event = match observe {
+                Some(id) => Ev::ObservedWait { id, still: !news && over == crate::frame::Over::Nothing },
+                None => Ev::ScreenWaited(task),
+            };
+            let _ = tx.send(event);
             log.ev("waited", json!({"ms": t0.elapsed().as_millis() as u64, "over": over.name(), "news": news}));
         });
     }
@@ -3769,7 +3804,10 @@ impl Agent {
         let goes_down = action.presses() || action.grabs();
         let sure = point.or_else(|| self.tip.last()).is_some_and(|p| self.task.insists(p));
         let look = target.as_ref().filter(|_| self.cfg.provider.precise && goes_down && !sure).map(|t| t.what.clone());
-        let job = Job::Do { gen_: a.generation, step: id, action: action.clone(), basis: a.basis.clone(), follows: row, look };
+        let job = match a.local {
+            Some((app, _)) => Job::Local { gen_: a.generation, step: id, app, basis: a.basis.clone() },
+            None => Job::Do { gen_: a.generation, step: id, action: action.clone(), basis: a.basis.clone(), follows: row, look },
+        };
         a.pressed.extend(point);
         self.task.steps.push(Step { flight, point, call, small: target.as_ref().is_some_and(|t| t.small), what: target.map(|t| clip(&t.what, WHAT)), private: action.private(), acts: vec![action.clone()], ..Step::plain(id, &action.describe(), &action.label(), STARTED) });
         self.announce();
@@ -3787,6 +3825,19 @@ impl Agent {
         }
     }
 
+    fn can_monitor(&self) -> bool {
+        self.cfg.session.stall_guard && !self.practice && !self.task.lasting && !self.task.open
+            && self.paused.is_none() && self.confirm.is_none() && self.task.holding().is_empty()
+    }
+
+    fn stalled(&mut self) {
+        self.log.ev("stalled", json!({"task": self.task.id}));
+        self.stop_task("操作没有进展");
+        let reason = "连续操作后画面没有变化，已停止。请确认目标或换一种操作。";
+        say!("{reason}");
+        ui::note(reason);
+    }
+
     fn on_executed(&mut self, o: Outcome) {
         if let (0, Kind::Failed((why, said))) = (o.step, &o.kind) {
             // something that was to stay down did not
@@ -3802,6 +3853,14 @@ impl Agent {
         let moved = self.where_it_was(&o);
         let times = self.pressed_here(o.step);
         let by = if self.paused.is_some() { ", because the user took over" } else { "" };
+        let guard = self.can_monitor() && self.generation.load(Ordering::Relaxed) == a.generation;
+        // A click followed by wait(screen) is a single observation. The executor may
+        // return early from the click to let the wait observe its result.
+        let followed_by_wait = matches!(a.queue.front().map(|q| &q.action), Some(Action::Wait { on: WaitFor::Screen }));
+        let missed_click = if guard {
+            self.task.steps.iter().rev().find(|s| s.id < o.step && !s.mark && s.flight == a.flight)
+                .filter(|s| s.unmoved).and_then(|s| s.acts.first()).filter(|a| a.presses()).cloned()
+        } else { None };
         let Some(st) = self.task.steps.iter_mut().find(|s| s.id == o.step) else { return };
         // what was done, and nothing about whether it helped: that is for the model to see on the next picture
         st.result = match &o.kind {
@@ -3828,6 +3887,21 @@ impl Agent {
         let bar = st.what.as_ref().is_some_and(|w| w.contains("任务栏") || w.to_lowercase().contains("taskbar"));
         if let Some(side) = st.point.filter(|_| bar && st.result.starts_with(DONE) && !self.practice).and_then(|p| displays::beside((self.taskbar)(p)?, p)) {
             st.result += &format!("; this place is not on the taskbar but {side} it");
+        }
+        use crate::progress::Advice;
+        let unchanged = guard && !o.hurried && !o.drifted && o.kind == Kind::Done { changed: false };
+        let advice = match st.acts.first() {
+            Some(action) if guard && followed_by_wait && st.unmoved && action.presses() => Advice::Continue,
+            Some(Action::Wait { .. }) => self.task.progress.observe(a.flight, a.front, a.basis.frame.display, missed_click.as_ref().filter(|_| unchanged)),
+            action => self.task.progress.observe(a.flight, a.front, a.basis.frame.display, action.filter(|_| unchanged)),
+        };
+        match advice {
+            Advice::Inspect => {
+                self.sharp = true;
+                st.result += "; no visible progress. Inspect the target before doing anything else";
+            }
+            Advice::Replan => st.result += "; no progress. Change strategy or ask the user. Do not repeat a submission",
+            _ => {}
         }
         let text = st.acts.first().map_or_else(|| st.text.clone(), Action::describe);
         let point = st.point;
@@ -3869,6 +3943,9 @@ impl Agent {
         say!("→ {}（{result}）", st.label);
         let news = format!("{}（{result}）", st.label);
         self.tell(&news);
+        if advice == Advice::Stop {
+            return self.stalled();
+        }
         // the rest is only given up if this step could not be done at all, or the user has something else in mind by now
         let going = matches!(o.kind, Kind::Done { .. }) && self.generation.load(Ordering::Relaxed) == a.generation;
         if !going && !a.queue.is_empty() {
@@ -3880,6 +3957,19 @@ impl Agent {
             say!("  以管理员身份运行本程序才能操作此窗口");
         }
         self.task.touched = Instant::now();
+        if let Some((_, heard)) = a.local {
+            if self.generation.load(Ordering::Relaxed) != a.generation || self.task.heard.len() != heard {
+                return self.after_step("not done");
+            }
+            if going {
+                self.task.led_to(heard, false);
+                return self.finish();
+            }
+            if o.kind == Kind::Failed(crate::executor::LOCAL_UNCERTAIN) {
+                ui::note(crate::executor::LOCAL_UNCERTAIN.1);
+                return self.stop_task("未确认应用启动");
+            }
+        }
         match o.kind {
             Kind::Done { .. } => {
                 self.task.wait_anew();
@@ -3951,6 +4041,7 @@ impl Agent {
 
     /// Cancel everything that was decided so far, keep the task.
     fn interrupt(&mut self) {
+        self.task.observed_wait = None;
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.drop_flights(|_| true);
         (self.dirty, self.look, self.held, self.put_off) = (false, None, None, None);

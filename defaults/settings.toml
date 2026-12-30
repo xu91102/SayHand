@@ -2,6 +2,7 @@
 # API keys do not belong here: set the variable named by key_env, or put it into a .env file next to this file.
 
 [app]
+local_apps = false                 # exact, standalone app commands only. See docs/performance.md
 language = "auto"                  # auto: as Windows | zh | en. The interface, and what it writes to you unless you ask for another language
 proxy = ""                         # "": follow the Windows system proxy | "none": connect directly | HTTP proxy address, e.g. 127.0.0.1:7890
 
@@ -100,7 +101,7 @@ usd_per_hour = 0.058               # for cost tracking only
 [mouse]
 size = 20                          # pointer overlay size in px at 100% scaling
 rest_s = 4.0                       # hide the overlay after this many idle seconds; it stays while a task is going on and for stand_by_s after it
-speed = "fast"                     # how the pointer moves: fast | slow, easy to follow with the eye
+speed = "fast"                     # how the pointer moves: fast | slow | turbo (short pointer animation)
 fast_ms = [180, 260, 520]          # how long it takes on its way with speed = "fast", in ms: for any way, more for each 1000 px, and at most. It never presses before it is there
 in_a_row_ms = [110, 170, 320]      # the same from one step of an answer to the next
 slow_ms = [380, 800, 1300]         # the same with speed = "slow"
@@ -109,9 +110,11 @@ patience_ms = 2000                 # give up on a click after waiting this long 
 stroke_ms = 60                     # drawing with speed = "fast": least time for each short piece of a line (20-120). Raise it if a drawing program loses parts of a curve
 
 [keyboard]
-letter_ms = 15                     # time between two typed letters (1-200). Raise it if a program loses letters or mixes them up
+batch_chars = 1                   # 1-16 Unicode characters per batch. Try 8 in editors that accept rapid input
+letter_ms = 15                     # time between batches (1-200). Raise it if a program loses letters or mixes them up
 
 [screen]
+adaptive = false                   # finish early after a single click when only its target changes and settles
 stop_button = true                 # task name and stop button at the top of the screen
 jpeg_quality = 85                  # 1-100
 fps = 30                           # local capture rate, 1-60
@@ -120,6 +123,7 @@ first_change_ms = 350              # wait this long for the first change after a
 max_settle_ms = 1500               # take the screenshot after this long even if the screen keeps changing
 
 [session]
+stall_guard = false                # stop repeated unchanged clicks, scrolling and waits across four model decisions
 ask_first = true                   # confirm irreversible steps (send, delete, pay)
 go_on_s = 0.8                      # after a click or key of yours, look again and go on from there once you have kept still this long (moving the mouse does not count); longer each time it happens; 0: wait for your words
 stand_by_s = 60                    # stay ready for so many seconds after a task is done: what you say then goes to the model at once, and the pointer stays where it is (0-3600)

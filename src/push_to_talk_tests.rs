@@ -1404,3 +1404,37 @@ async fn with_a_key_nothing_changes_when_tasks_decide_who_listens() {
 
 #[path = "own_service_tests.rs"]
 mod own_service_tests;
+
+#[tokio::test]
+async fn local_open_waits_for_confirmation_from_the_executor_without_a_model_request() {
+    let mut r = held("local-open", None);
+    r.a.cfg.app.local_apps = true;
+    r.type_in("打开记事本");
+    assert!(matches!(r.jobs.try_recv(), Ok(Job::Local { app, .. }) if app.name == "记事本"));
+    assert!(r.a.flights.is_empty());
+    r.hands_done(true);
+    assert!(r.a.task.finished.is_some() && r.a.flights.is_empty());
+
+    for (i, (enabled, execute, line)) in [(false, true, "打开记事本"), (true, false, "打开记事本"), (true, true, "打开记事本输入文字")].into_iter().enumerate() {
+        let mut r = held(&format!("local-normal-{i}"), None);
+        r.a.cfg.app.local_apps = enabled;
+        r.a.opts.execute = execute;
+        r.type_in(line);
+        assert!(r.jobs.try_recv().is_err());
+        assert_eq!(r.asked(), Some("speech"));
+    }
+}
+
+#[tokio::test]
+async fn local_only_falls_back_before_any_launch_was_attempted() {
+    for (i, reason) in [crate::executor::LOCAL_MISSED, crate::executor::LOCAL_UNCERTAIN].into_iter().enumerate() {
+        let mut r = held(&format!("local-fail-{i}"), None);
+        r.a.cfg.app.local_apps = true;
+        r.type_in("打开记事本");
+        let Job::Local { step, .. } = r.jobs.try_recv().unwrap() else { panic!("expected a local action") };
+        r.a.on_executed(Outcome { step, kind: Kind::Failed(reason), hurried: false, rested: false, drifted: false,
+            notes: Default::default(), started: None, acted: Instant::now() });
+        assert_eq!(r.asked().is_some(), reason == crate::executor::LOCAL_MISSED);
+        assert!(r.jobs.try_recv().is_err());
+    }
+}

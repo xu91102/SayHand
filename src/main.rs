@@ -35,6 +35,8 @@ mod laps;
 mod level_meter;
 mod listener;
 mod live_rtc;
+mod local_router;
+mod local_windows;
 mod log;
 mod memory;
 mod offers;
@@ -42,6 +44,7 @@ mod overlay;
 mod phrases;
 mod pointer_lease;
 mod probe;
+mod progress;
 mod prompts;
 mod proxy;
 mod replay;
@@ -546,6 +549,8 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
         speed: cfg.mouse.speed,
         paces: (&cfg.mouse).into(),
         letter: cfg.keyboard.letter_ms,
+        batch_chars: cfg.keyboard.batch_chars,
+        adaptive: cfg.screen.adaptive,
         settle: frame::Settle { first: ms(cfg.screen.first_change_ms), quiet: ms(cfg.screen.quiet_ms), max: ms(cfg.screen.max_settle_ms) },
         stroke: ms(cfg.mouse.stroke_ms),
         generation: generation.clone(),

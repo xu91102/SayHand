@@ -97,6 +97,7 @@ pub struct Link {
 
 #[derive(Clone)]
 pub struct Ask {
+    pub shared: SharedPictures,
     /// None: a quick question that only needs the words.
     pub frame: Option<Arc<Frame>>,
     /// Where on it the last press went, if it may have missed: that place gets a small red cross, only for the model.
@@ -131,7 +132,7 @@ impl Ask {
 
     /// A question that only needs the words.
     pub fn quick(text: String, marks: (bool, bool)) -> Self {
-        Self { frame: None, cross: None, back: vec![], text, marks, views: vec![], film: None, think: false, plain: false, size: (1920, 1080), scale: 1.0, link: None, open: false }
+        Self { shared: Default::default(), frame: None, cross: None, back: vec![], text, marks, views: vec![], film: None, think: false, plain: false, size: (1920, 1080), scale: 1.0, link: None, open: false }
     }
 }
 
@@ -175,6 +176,45 @@ struct Pictures {
     views: Vec<(View, String)>,
     /// What it says, and the picture if there is one.
     film: Option<(String, Option<String>)>,
+}
+
+/// Only the two copies sent simultaneously may share pixels. A delayed retry may use a newer frame.
+#[derive(Default, Clone)]
+pub struct SharedPictures(Option<Arc<tokio::sync::OnceCell<Arc<Pictures>>>>);
+
+impl Ask {
+    pub fn twin(&mut self) -> Self {
+        self.shared.0 = Some(Arc::default());
+        self.clone()
+    }
+
+    async fn pictures(&mut self, quality: u8, encoded_in: (u32, u32)) -> Result<Arc<Pictures>> {
+        let (frame, cross) = (self.frame.clone(), self.cross);
+        let (back, views, film) = (std::mem::take(&mut self.back), std::mem::take(&mut self.views), self.film.take());
+        let encode = || async move {
+            tokio::task::spawn_blocking(move || {
+                let mut see = Pictures { back: back.iter().map(|(id, jpeg)| (*id, url(jpeg))).collect(), ..Pictures::default() };
+                if let Some(f) = frame {
+                    let now = match cross {
+                        Some(at) => crops::crossed(&f, at, encoded_in, quality)?,
+                        None => f.jpeg_in(quality, encoded_in)?,
+                    };
+                    see.now = Some(url(&now));
+                    see.views = views.into_iter().map(|v| v.jpeg(&f, quality).map(|j| (v, url(&j)))).collect::<Result<_>>()?;
+                }
+                see.film = film.map(|s| {
+                    let picture = (!s.px.is_empty()).then(|| s.jpeg(quality).map(|j| url(&j))).transpose()?;
+                    anyhow::Ok((s.text, picture))
+                }).transpose()?;
+                anyhow::Ok(Arc::new(see))
+            })
+            .await?
+        };
+        match self.shared.0.take() {
+            Some(cell) => cell.get_or_try_init(encode).await.cloned(),
+            None => encode().await,
+        }
+    }
 }
 
 /// Every request brings its own credentials.
@@ -886,7 +926,7 @@ impl Vision {
     async fn read(&self, mut a: Ask, hold: Hold, size: &mut (u32, u32), on: &mut impl FnMut((u32, u32), ModelEv), later: &mut Later, looked: &Looked) -> Result<ModelEv> {
         let mut row = Row::default();
         let t0 = Instant::now();
-        let (quality, frame, cross, back, views, film) = (self.quality, a.frame.clone(), a.cross, std::mem::take(&mut a.back), std::mem::take(&mut a.views), a.film.take());
+        let frame = a.frame.clone();
         let silent = self.silence(if a.think || self.ponders() { SILENT_THINKING } else { SILENT });
         *size = a.size;
         let whole = a.size;
@@ -896,23 +936,7 @@ impl Vision {
         let (times, rows) = (self.provider.second_look_times, self.provider.api == Api::DeepSeek);
         // with a look before every press this one would be the second for the same thing
         let twice = frame.clone().filter(|_| self.provider.second_look && !self.provider.precise).map(|f| (Whole { screen: (f.w, f.h), sent: whole, scale: a.scale, limit: self.limit() }, f));
-        let see = tokio::task::spawn_blocking(move || {
-            let mut see = Pictures { back: back.iter().map(|(id, jpeg)| (*id, url(jpeg))).collect(), ..Pictures::default() };
-            if let Some(f) = frame {
-                let now = match cross {
-                    Some(at) => crops::crossed(&f, at, encoded_in, quality)?,
-                    None => f.jpeg_in(quality, encoded_in)?,
-                };
-                see.now = Some(url(&now));
-                see.views = views.into_iter().map(|v| v.jpeg(&f, quality).map(|j| (v, url(&j)))).collect::<Result<_>>()?;
-            }
-            see.film = film.map(|s| {
-                let picture = (!s.px.is_empty()).then(|| s.jpeg(quality).map(|j| url(&j))).transpose()?;
-                anyhow::Ok((s.text, picture))
-            }).transpose()?;
-            anyhow::Ok(see)
-        })
-        .await??;
+        let see = a.pictures(self.quality, encoded_in).await?;
         let kb = see.now.iter().chain(see.views.iter().map(|v| &v.1)).chain(see.film.iter().filter_map(|f| f.1.as_ref())).map(|u| u.len()).sum::<usize>() / 1024;
         let encoded = t0.elapsed().as_millis() as u64;
         let mut body = self.body(&a, &see);
@@ -1134,6 +1158,42 @@ fn says_yes(r: &Value) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn twins_share_pixels_but_later_questions_do_not() {
+        let mut a = Ask { frame: Some(Arc::new(crate::frame::tests::flat(64, 36, 9))), ..Ask::quick(String::new(), (false, false)) };
+        let mut later = a.clone();
+        let mut b = a.twin();
+        let (x, y) = tokio::join!(a.pictures(85, (64, 36)), b.pictures(85, (64, 36)));
+        let (x, y) = (x.unwrap(), y.unwrap());
+        assert!(Arc::ptr_eq(&x, &y));
+        later.frame = Some(Arc::new(crate::frame::tests::flat(64, 36, 240)));
+        assert_ne!(x.now, later.pictures(85, (64, 36)).await.unwrap().now);
+    }
+
+    #[tokio::test]
+    #[ignore = "wall-clock benchmark"]
+    async fn desktop_latency_encoding() {
+        let f = Arc::new(Frame::load(std::path::Path::new("testdata/sim/desktop.png")).unwrap());
+        let size = crops::kept(f.w, f.h, 1.0);
+        let mut samples = [vec![], vec![]];
+        for n in 0..32 {
+            for mode in [n % 2, 1 - n % 2] {
+                let mut a = Ask { frame: Some(f.clone()), ..Ask::quick(String::new(), (false, false)) };
+                let mut b = if mode == 1 { a.twin() } else { a.clone() };
+                let t = Instant::now();
+                let (x, y) = tokio::join!(a.pictures(85, size), b.pictures(85, size));
+                let elapsed = t.elapsed().as_micros() as u64;
+                let (x, y) = (x.unwrap(), y.unwrap());
+                assert!(x.now.is_some() && x.now == y.now);
+                assert_eq!(Arc::ptr_eq(&x, &y), mode == 1);
+                if n > 0 { samples[mode].push(elapsed); }
+            }
+        }
+        for (mode, times) in ["separate", "shared"].into_iter().zip(samples) {
+            println!("LATENCY {mode} encode us={times:?} median={}", crate::bench::percentile(&mut times.clone(), 0.5));
+        }
+    }
 
     /// Feed calls (name, arguments) piece by piece, `n` characters at a time, and write down what comes out.
     fn read(calls: &[(&str, &str)], n: usize) -> Vec<String> {

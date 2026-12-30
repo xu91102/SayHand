@@ -107,7 +107,11 @@ pub struct Basis {
     pub insist: bool,
 }
 
+pub const LOCAL_MISSED: Why = ("no local action attempted; use the screen", "未在本机找到唯一目标，改用画面");
+pub const LOCAL_UNCERTAIN: Why = ("activation not verified; do not repeat", "已尝试打开，未能确认前台窗口，请检查");
+
 pub enum Job {
+    Local { gen_: u64, step: usize, app: crate::local_router::App, basis: Basis },
     /// Start moving; the click itself follows in `Do` with the same point.
     Aim { gen_: u64, x: i32, y: i32, basis: Basis },
     /// `follows`: right after another step of the same answer. `look`: just before the mouse button goes down the place is looked at once more,
@@ -280,6 +284,8 @@ pub struct Executor {
     pub paces: Paces,
     /// So long lies between two letters. Some programs, such as the Notepad of Windows 11, mix them up if they come faster.
     pub letter: u64,
+    pub batch_chars: usize,
+    pub adaptive: bool,
     pub settle: Settle,
     /// The least time for a piece of a line that is being drawn.
     pub stroke: Duration,
@@ -400,6 +406,15 @@ impl Executor {
                     let r = self.check(&basis, None).and_then(|_| self.travel(gen_, x, y));
                     self.aimed = Some((gen_, x, y, r, t));
                 }
+                Job::Local { gen_, step, app, basis } => {
+                    let started = Instant::now();
+                    let kind = match self.activate(gen_, app, &basis) {
+                        Ok(changed) => Kind::Done { changed },
+                        Err(k) => k,
+                    };
+                    on(Outcome { step, kind, hurried: false, rested: false, drifted: false,
+                        notes: Notes::default(), started: Some(started), acted: Instant::now() });
+                }
                 Job::Do { gen_, step, action, basis, follows, look } => {
                     let mut started = None;
                     self.look = look;
@@ -427,6 +442,25 @@ impl Executor {
             }
         }
         self.let_go();
+    }
+
+    fn activate(&mut self, gen_: u64, app: crate::local_router::App, basis: &Basis) -> Result<bool, Kind> {
+        self.live(gen_)?;
+        if self.practice || self.grip.holds() { return Err(Kind::Failed(LOCAL_MISSED)); }
+        self.wait_for_hands(gen_, &Action::OpenApp { name: app.name.into() })?;
+        self.check(basis, None)?;
+        let current = || self.live(gen_).is_ok() && self.body.foreground() == basis.foreground;
+        if !self.body.request_app(app, &current) {
+            self.live(gen_)?;
+            return Err(Kind::Failed(LOCAL_MISSED));
+        }
+        let until = Instant::now() + APPEARS;
+        loop {
+            self.live(gen_)?;
+            if self.body.active_app(app) { return Ok(self.body.foreground() != basis.foreground); }
+            if Instant::now() >= until { return Err(Kind::Failed(LOCAL_UNCERTAIN)); }
+            nap(25);
+        }
     }
 
     // ---- what stays down ----
@@ -552,7 +586,7 @@ impl Executor {
 
     /// In the middle of a line: this is not the first piece of it, and one more comes.
     fn drawing(&self) -> bool {
-        self.speed == Speed::Fast && self.grip.button.is_some() && self.grip.moves > 1 && self.next.is(Next::MOVES)
+        self.speed != Speed::Slow && self.grip.button.is_some() && self.grip.moves > 1 && self.next.is(Next::MOVES)
     }
 
     /// The step just done and the next one belong to a drawing: nobody has to look what the screen makes of it in between.
@@ -575,7 +609,7 @@ impl Executor {
         let dur = Duration::from_secs_f64((dx.hypot(dy) / pace).clamp(least, DRAG[1]));
         let (ox, oy) = std::mem::replace(&mut self.grip.way, (dx, dy));
         // by more than 45 degrees
-        if self.speed == Speed::Fast && dx * ox + dy * oy < 0.7 * dx.hypot(dy) * ox.hypot(oy) {
+        if self.speed != Speed::Slow && dx * ox + dy * oy < 0.7 * dx.hypot(dy) * ox.hypot(oy) {
             self.pass(gen_, Instant::now() + CORNER)?;
         }
         let (t0, n) = (Instant::now(), (dur.as_millis() / 7).max(2) as u32);
@@ -711,6 +745,8 @@ impl Executor {
         });
         let pace = match self.speed {
             Speed::Slow => self.paces.slow,
+            Speed::Turbo if self.follows => [15.0, 30.0, 80.0],
+            Speed::Turbo => [30.0, 60.0, 150.0],
             Speed::Fast if self.follows && self.grip.drew => HOP,
             Speed::Fast if self.follows => self.paces.in_a_row,
             Speed::Fast => self.paces.fast,
@@ -933,7 +969,10 @@ impl Executor {
         let gone = || self.generation.load(Ordering::Relaxed) != gen_;
         let next = || if whole { self.next.get() } else { 0 };
         let t0 = Instant::now();
-        let mut over = self.store.wait(self.last_press, self.settle, || gone() || next() != 0);
+        let target = if self.adaptive && matches!(a, Action::Click { .. }) {
+            self.notes.pressed.or(a.point())
+        } else { None };
+        let mut over = self.store.wait_near(self.last_press, self.settle, target, || gone() || next() != 0);
         let mut opens = false;
         if next() != 0 && !gone() {
             self.hurried = true;
@@ -1036,7 +1075,7 @@ impl Executor {
             Action::Release => {
                 if self.grip.button.is_some() {
                     self.pass(gen_, Instant::now() + DROP)?;
-                    self.grip.drew = self.speed == Speed::Fast && self.grip.moves > 1;
+                    self.grip.drew = self.speed != Speed::Slow && self.grip.moves > 1;
                 }
                 self.last_press = Instant::now();
                 self.let_go();
@@ -1106,13 +1145,32 @@ impl Executor {
 
     fn type_text(&mut self, gen_: u64, text: &str) -> Result<(), Kind> {
         let gap = if self.search { self.letter.max(12) } else { self.letter };
-        for (i, c) in text.replace("\r\n", "\n").chars().enumerate() {
+        // Search is timing sensitive. Never combine Enter/Tab with text or split a surrogate pair.
+        let batch = if self.search { 1 } else { self.batch_chars };
+        let front = (batch > 1).then(|| self.body.foreground());
+        let focus = front.and_then(|_| self.body.typing_target());
+        let batch = if focus.is_some() { batch } else { 1 };
+        let text = text.replace("\r\n", "\n");
+        let mut chars = text.chars().enumerate().peekable();
+        while let Some((i, c)) = chars.next() {
             self.live(gen_).map_err(|_| Kind::Aborted { typed: i })?;
+            if front.is_some_and(|w| self.body.foreground() != w) || (focus.is_some() && focus != self.body.typing_target()) {
+                return Err(Kind::Aborted { typed: i });
+            }
             self.last_press = Instant::now();
             let ok = match c {
                 '\n' | '\r' => self.body.key(ENTER, true) && self.body.key(ENTER, false),
                 '\t' => self.body.key(TAB, true) && self.body.key(TAB, false),
-                c => c.encode_utf16(&mut [0; 2]).iter().all(|&u| self.body.unicode(u)),
+                c if batch == 1 => c.encode_utf16(&mut [0; 2]).iter().all(|&u| self.body.unicode(u)),
+                c => {
+                    let mut units = [0u16; 32];
+                    let mut len = c.encode_utf16(&mut units).len();
+                    for _ in 1..batch.min(units.len() / 2) {
+                        let Some((_, next)) = chars.next_if(|&(_, ch)| !matches!(ch, '\n' | '\r' | '\t')) else { break };
+                        len += next.encode_utf16(&mut units[len..]).len();
+                    }
+                    self.body.unicode_batch(&units[..len])
+                }
             };
             Self::sent(ok)?;
             nap(gap);
@@ -1142,6 +1200,8 @@ mod tests {
         drags: AtomicBool,
         /// Runs while a button is being pressed.
         meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        unknown_focus: AtomicBool,
+        after_letter: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     struct FakeBody {
@@ -1178,7 +1238,11 @@ mod tests {
             if down { self.held.push(vk) } else { self.held.retain(|&k| k != vk) }
             self.log(format!("key {vk:#x} {down}"))
         }
+        fn typing_target(&self) -> Option<(u64, u64)> {
+            (!self.s.unknown_focus.load(Ordering::Relaxed)).then(|| (self.foreground(), 0))
+        }
         fn unicode(&mut self, u: u16) -> bool {
+            if let Some(f) = self.s.after_letter.lock().unwrap().take() { f(); }
             self.log(format!("u{u:x}"))
         }
         fn wheel(&mut self, d: i32) -> bool {
@@ -1278,10 +1342,10 @@ mod tests {
     }
 
     fn rig_with_closer(speed: Speed, practice: bool, settle: Settle, short: bool, closer: Option<Closer>) -> Rig {
-        timed_rig(speed, practice, settle, short, closer, 3)
+        timed_rig(speed, practice, settle, short, closer, (3, 1, false))
     }
 
-    fn timed_rig(speed: Speed, practice: bool, settle: Settle, short: bool, closer: Option<Closer>, letter: u64) -> Rig {
+    fn timed_rig(speed: Speed, practice: bool, settle: Settle, short: bool, closer: Option<Closer>, (letter, batch_chars, adaptive): (u64, usize, bool)) -> Rig {
         let ms = Duration::from_millis;
         let (s, store, gen_) = (Arc::new(Shared::default()), Arc::new(FrameStore::default()), Arc::new(AtomicU64::new(1)));
         store.push(flat(800, 600, 200));
@@ -1299,6 +1363,8 @@ mod tests {
             speed,
             paces: (&Mouse::default()).into(),
             letter,
+            batch_chars,
+            adaptive,
             settle,
             stroke: ms(60),
             generation: gen_.clone(),
@@ -1325,17 +1391,98 @@ mod tests {
         Rig { s, store, gen_, lease, tx, rx, basis, ink, next, thread }
     }
 
+    #[test]
+    fn batches_preserve_surrogates_and_key_boundaries() {
+        let ms = Duration::from_millis;
+        let r = timed_rig(Speed::Turbo, false, Settle { first: ms(10), quiet: ms(5), max: ms(30) }, false, None, (2, 2, false));
+        assert_eq!(r.go(Action::Type { text: "中🙂a\r\n\tb".into() }), Kind::Done { changed: false });
+        assert_eq!(r.events(), ["u4e2d", "ud83d", "ude42", "u61", "key 0xd true", "key 0xd false", "key 0x9 true", "key 0x9 false", "u62"]);
+    }
+
+    #[test]
+    fn local_jobs_never_type_into_the_desktop_on_a_miss_or_cancellation() {
+        let r = rig(Speed::Fast);
+        let app = crate::local_router::command("打开记事本").unwrap();
+        for (gen_, expected) in [(1, Kind::Failed(LOCAL_MISSED)), (0, Kind::Aborted { typed: 0 })] {
+            r.tx.send(Job::Local { gen_, step: 1, app, basis: r.basis.clone() }).unwrap();
+            assert_eq!(r.rx.recv_timeout(Duration::from_secs(2)).unwrap().kind, expected);
+            assert!(r.events().is_empty());
+        }
+    }
+
+    #[test]
+    fn focus_change_stops_before_the_next_batch() {
+        let ms = Duration::from_millis;
+        let r = timed_rig(Speed::Fast, false, Settle { first: ms(10), quiet: ms(5), max: ms(30) }, false, None, (2, 2, false));
+        let state = r.s.clone();
+        *r.s.after_letter.lock().unwrap() = Some(Box::new(move || state.fg.store(2, Ordering::Relaxed)));
+        assert_eq!(r.go(Action::Type { text: "abcd".into() }), Kind::Aborted { typed: 2 });
+        assert_eq!(r.events(), ["u61", "u62"]);
+    }
+
+    // Tool calls recorded against testdata/sim/desktop.png. Replaying both sides with
+    // the same coordinates isolates local execution from provider latency.
+    #[test]
+    #[ignore = "wall-clock benchmark"]
+    fn desktop_latency_replay() {
+        let calls = [(43, 225), (52, 231), (51, 243), (55, 250), (52, 242)];
+        let ms = Duration::from_millis;
+        let mut samples = [vec![], vec![]];
+        for (i, (x, y)) in calls.into_iter().enumerate() {
+            assert!((12..=100).contains(&x) && (216..=284).contains(&y));
+            for mode in [i % 2, 1 - i % 2] {
+                let speed = [Speed::Fast, Speed::Turbo][mode];
+                let mut r = timed_rig(speed, false, Settle { first: ms(350), quiet: ms(150), max: ms(1500) }, false, None, (15, 1, false));
+                r.store.push(Frame::load(std::path::Path::new("testdata/sim/desktop.png")).unwrap());
+                r.basis.frame = r.store.latest().unwrap();
+                let t = Instant::now();
+                assert_eq!(r.go(Action::DoubleClick { x, y }), Kind::Done { changed: false });
+                samples[mode].push(t.elapsed().as_micros() as u64);
+                let events = r.events();
+                assert!(events.contains(&format!("to {x},{y}")));
+                assert_eq!(events.iter().filter(|e| e.ends_with(" down")).count(), 2);
+            }
+        }
+        for (mode, times) in ["stock", "turbo"].into_iter().zip(samples) {
+            println!("LATENCY {mode} replay us={times:?} median={}", crate::bench::percentile(&mut times.clone(), 0.5));
+        }
+    }
+
+    #[test]
+    fn unavailable_focus_still_checks_the_window_after_every_character() {
+        let ms = Duration::from_millis;
+        let r = timed_rig(Speed::Fast, false, Settle { first: ms(10), quiet: ms(5), max: ms(30) }, false, None, (2, 2, false));
+        r.s.unknown_focus.store(true, Ordering::Relaxed);
+        let state = r.s.clone();
+        *r.s.after_letter.lock().unwrap() = Some(Box::new(move || state.fg.store(2, Ordering::Relaxed)));
+        assert_eq!(r.go(Action::Type { text: "abcd".into() }), Kind::Aborted { typed: 1 });
+        assert_eq!(r.events(), ["u61"]);
+    }
+
     // Real executor, synthetic input sink. Exclude rig construction and the warm-up.
     #[test]
     #[ignore = "wall-clock benchmark"]
     fn desktop_latency() {
-        let cfg = crate::config::Config::default();
+        let mut cfg = crate::config::Config::default();
+        for mode in ["stock", "turbo", "adaptive"] {
+            if mode == "turbo" {
+                cfg.mouse.speed = Speed::Turbo;
+                cfg.keyboard.batch_chars = 8;
+                cfg.keyboard.letter_ms = 3;
+            }
+            cfg.screen.adaptive = mode == "adaptive";
+            measure_executor(&cfg, mode);
+        }
+    }
+
+    fn measure_executor(cfg: &crate::config::Config, mode: &str) {
         let ms = Duration::from_millis;
         let settle = Settle { first: ms(cfg.screen.first_change_ms), quiet: ms(cfg.screen.quiet_ms), max: ms(cfg.screen.max_settle_ms) };
         for case in ["pointer", "typing", "focus"] {
+            if mode == "adaptive" && case != "focus" { continue; }
             let mut samples = Vec::new();
             for n in 0..12 {
-                let r = timed_rig(cfg.mouse.speed, false, settle, false, None, cfg.keyboard.letter_ms);
+                let r = timed_rig(cfg.mouse.speed, false, settle, false, None, (cfg.keyboard.letter_ms, cfg.keyboard.batch_chars, cfg.screen.adaptive));
                 let action = match case {
                     "typing" => Action::Type { text: "中文abc".repeat(12) },
                     "focus" => {
@@ -1352,14 +1499,17 @@ mod tests {
                 let events = r.events();
                 match case {
                     "typing" => assert_eq!(events, "中文abc".repeat(12).encode_utf16().map(|c| format!("u{c:x}")).collect::<Vec<_>>()),
-                    "focus" => assert!(events.iter().any(|v| v.ends_with(" down"))),
+                    "focus" => {
+                        assert_eq!(o.kind, Kind::Done { changed: true });
+                        assert!(events.iter().any(|v| v.ends_with(" down")));
+                    }
                     _ => assert!(events.iter().any(|v| v == "to 400,300")),
                 }
                 if n > 0 {
                     samples.push(elapsed);
                 }
             }
-            println!("LATENCY {case} us={samples:?} median={}", crate::bench::percentile(&mut samples.clone(), 0.5));
+            println!("LATENCY {mode} {case} us={samples:?} median={}", crate::bench::percentile(&mut samples.clone(), 0.5));
         }
     }
 
