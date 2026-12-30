@@ -1,0 +1,37 @@
+name: Check independent SayHand branches
+on:
+  push:
+    branches: [perf/checks]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        change: [pictures, pointer, typing, settle, guard, apps]
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/perf/${{ matrix.change }}
+          persist-credentials: false
+      - name: Record revision
+        run: git log -1 --format="%H %T"
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: sayhand-msvc-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
+      - name: Build the application
+        run: cargo build --locked --bin sayhand --profile test
+      - name: Check the shared image benchmark
+        if: matrix.change == 'pictures'
+        run: cargo test --locked --bin sayhand desktop_latency_encoding -- --ignored --nocapture
+      - name: Regression tests
+        run: cargo test --locked --bin sayhand -- --test-threads=2
