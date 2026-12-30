@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        change: [keypad, pictures, pointer, typing, settle, guard, apps]
+        change: [lean]
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_TEST_OPT_LEVEL: "1"
@@ -23,22 +23,23 @@ jobs:
       - name: Record the branch commit and source tree
         run: git log -1 --format="%H %T"
       - uses: actions/checkout@v4
-        if: matrix.change != 'keypad'
         with:
           path: keypad-fix
           ref: refs/heads/perf/keypad
           fetch-depth: 2
           persist-credentials: false
       - name: Apply the independently reviewed test change only
-        if: matrix.change != 'keypad'
         shell: bash
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = c79b5b3080aa0c034dea3c7370e461068388c25e
           git -C keypad-fix log -1 --format="%H %T"
           test "$(git -C keypad-fix rev-parse HEAD^{tree})" = 8e7c2bcfdf3f4c83799610f7470f687660a31063
           test "$(git -C keypad-fix rev-parse HEAD^)" = 7ea361438903d520698aa604a07d74cd73374372
           git -C keypad-fix diff HEAD^ HEAD -- src/agent_tests.rs | git apply --index
           git diff --cached --stat
           git write-tree
+      - name: Show step requests and Enter feedback separately
+        run: cargo test --locked --bin sayhand six_numbers_and_a_field_take_ -- --test-threads=2 --nocapture
       - name: Complete Windows regression suite
-        run: cargo test --locked --bin sayhand -- --test-threads=2
+        run: cargo test --locked -- --test-threads=2
