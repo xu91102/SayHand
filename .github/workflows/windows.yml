@@ -8,17 +8,13 @@ jobs:
   windows:
     runs-on: windows-2025
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        change: [lean]
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_TEST_OPT_LEVEL: "1"
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: refs/heads/perf/${{ matrix.change }}
+          ref: refs/heads/fix/late-action
           persist-credentials: false
       - name: Record the branch commit and source tree
         run: git log -1 --format="%H %T"
@@ -32,7 +28,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = c79b5b3080aa0c034dea3c7370e461068388c25e
+          test "$(git rev-parse HEAD^{tree})" = 5c55adc54be01e79b7939f2aed231d6af44adbc7
           git -C keypad-fix log -1 --format="%H %T"
           test "$(git -C keypad-fix rev-parse HEAD^{tree})" = 8e7c2bcfdf3f4c83799610f7470f687660a31063
           test "$(git -C keypad-fix rev-parse HEAD^)" = 7ea361438903d520698aa604a07d74cd73374372
@@ -42,4 +38,4 @@ jobs:
       - name: Show step requests and Enter feedback separately
         run: cargo test --locked --bin sayhand six_numbers_and_a_field_take_ -- --test-threads=2 --nocapture
       - name: Complete Windows regression suite
-        run: cargo test --locked -- --test-threads=2
+        run: cargo test --locked -- --test-threads=4
