@@ -1,48 +1,42 @@
-name: Check SayHand timing tests on Windows
+name: Check both SayHand timing fixes on Windows
 on:
   push:
     branches: [perf/checks]
 permissions:
   contents: read
 jobs:
-  windows:
+  combined:
     runs-on: windows-2025
     timeout-minutes: 50
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - branch: halves
-            test: both_halves_go_along_if_wanted
-          - branch: pause
-            test: a_pause_at_the_end_of_every_answer_costs_next_to_nothing
-    name: ${{ matrix.branch }}
     env:
       RUST_TEST_THREADS: "4"
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: refs/heads/test/${{ matrix.branch }}
+          ref: 51154667994d402f4d55c8acf52c9a318c86df37
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 22841cf01272de2d28a95baa333b349fc386c414
+          path: halves
           fetch-depth: 2
           persist-credentials: false
-      - name: Record revision and verify base
-        id: revision
+      - name: Verify the combined source tree
+        id: source
         shell: bash
         run: |
           set -euo pipefail
           git log -1 --format="%H %T"
-          test "$(git rev-parse HEAD^)" = b4b66d0d102cb13dfaa406d6c900926b8b969371
-          git diff --stat HEAD^ HEAD
-      - name: Run the affected test twice
+          git -C halves log -1 --format="%H %T"
+          git -C halves diff HEAD^ HEAD -- src/push_to_talk_tests.rs | git apply --index
+          git write-tree
+          test "$(git write-tree)" = 25276ff8d57a52981a3c2740462d6caa11b91002
+      - name: Run both timing tests
         shell: bash
         run: |
           set -euo pipefail
-          result=0
-          for pass in 1 2; do
-            cargo test --locked --bin sayhand "${{ matrix.test }}" -- --nocapture | tee "$RUNNER_TEMP/check-$pass.log" || result=1
-            grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/check-$pass.log" || result=1
-          done
-          exit "$result"
-      - name: Run the full suite with the README settings
-        if: ${{ !cancelled() && steps.revision.outcome == 'success' }}
+          cargo test --locked --bin sayhand -- both_halves_go_along_if_wanted a_pause_at_the_end_of_every_answer_costs_next_to_nothing --nocapture | tee "$RUNNER_TEMP/timing.log"
+          grep -Fq "test result: ok. 2 passed; 0 failed" "$RUNNER_TEMP/timing.log"
+      - name: Run the README suite
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
         run: cargo test --locked
